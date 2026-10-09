@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: vet, staticcheck, race tests, fixtures, the README's demo, an independent verifier
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go install honnef.co/go/tools/cmd/staticcheck@latest && staticcheck ./...
+      - run: go test -race -count=1 ./...
+      - run: go build -o bin/chainlog ./cmd/chainlog
+      - name: the committed fixtures must be what the generator writes
+        run: |
+          go run ./scripts/mkfixtures /tmp/fixtures
+          diff -r testdata /tmp/fixtures
+      - name: the README's demo must be what the binary prints
+        run: ./scripts/check-readme.sh
+      - name: an independent implementation of the format must agree with the Go one
+        run: |
+          python scripts/verify_independent.py testdata/audit.log
+          python scripts/verify_independent.py testdata/truncated.log
+          python scripts/verify_independent.py testdata/rewritten.log
+          ! python scripts/verify_independent.py testdata/tampered.log
+          # Logs the Go tool writes right now, with payloads that are hard to escape.
+          ./bin/chainlog append /tmp/live.log 'plain'
+          ./bin/chainlog append /tmp/live.log 'quote " backslash \ tab here'
+          ./bin/chainlog append /tmp/live.log $'multi\nline'
+          ./bin/chainlog append /tmp/live.log $'line separator \xe2\x80\xa8 and emoji \U0001F600 and <b>&amp;</b>'
+          python scripts/verify_independent.py /tmp/live.log
+          ./bin/chainlog verify /tmp/live.log
+
+  fuzz:
+    name: fuzz the record parser and the verifier for 30 seconds each
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - run: go test -run '^$' -fuzz '^FuzzParseEntry$' -fuzztime 30s .
+      - run: go test -run '^$' -fuzz '^FuzzVerify$' -fuzztime 30s .
+
+  secrets:
+    name: credsweep over the full commit history
+    runs-on: ubuntu-latest
+    steps:
+      # A shallow clone would let credsweep report a false all-clear.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - run: go install github.com/sriharifortitude/credsweep/cmd/credsweep@v0.1.3
+      - run: credsweep scan .
